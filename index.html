@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Gesture Game Hub</title>
+  <title>Hand Gesture Recognizer</title>
   <style>
     body {
       margin: 0;
@@ -27,17 +27,18 @@
       margin-bottom: 1rem;
     }
 
-    #finger-count {
-      font-size: 1.25rem;
-      font-weight: 600;
-    }
-
     .stage {
       position: relative;
       width: 100%;
       aspect-ratio: 4 / 3;
       overflow: hidden;
       background: #030712;
+      border-radius: 0.75rem;
+    }
+
+    .camera-view {
+      position: absolute;
+      inset: 0;
       transform: scaleX(-1);
     }
 
@@ -49,20 +50,134 @@
       height: 100%;
       object-fit: contain;
     }
+
+    #gesture-overlay {
+      position: absolute;
+      top: 1rem;
+      left: 1rem;
+      display: grid;
+      gap: 0.5rem;
+      max-width: calc(100% - 2rem);
+      z-index: 1;
+    }
+
+    .gesture-label {
+      padding: 0.5rem 0.75rem;
+      border-radius: 0.5rem;
+      background: rgb(17 24 39 / 85%);
+      font-weight: 600;
+    }
+
+    #swipe-indicator {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      z-index: 2;
+      color: #facc15;
+      font-size: 4rem;
+      font-weight: 700;
+      line-height: 1;
+      pointer-events: none;
+      transform: translate(-50%, -50%);
+    }
+
+    #swipe-debug {
+      position: absolute;
+      right: 1rem;
+      bottom: 1rem;
+      z-index: 2;
+      padding: 0.25rem 0.5rem;
+      border-radius: 0.35rem;
+      background: rgb(17 24 39 / 85%);
+      font: 0.75rem/1.4 monospace;
+    }
+
+    #presentation {
+      margin-top: 1.5rem;
+      padding: 1.25rem;
+      border-radius: 0.75rem;
+      background: #1f2937;
+    }
+
+    #presentation.light-theme {
+      color: #111827;
+      background: #f3f4f6;
+    }
+
+    .slide-card {
+      min-height: 8rem;
+      padding: 1rem;
+      border-radius: 0.5rem;
+      background: rgb(3 7 18 / 35%);
+    }
+
+    #presentation.light-theme .slide-card {
+      background: rgb(255 255 255 / 75%);
+    }
+
+    .presentation-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-top: 1rem;
+    }
+
+    button {
+      padding: 0.5rem 0.75rem;
+      border: 0;
+      border-radius: 0.4rem;
+      color: #f3f4f6;
+      background: #374151;
+      font: inherit;
+      cursor: pointer;
+    }
+
+    #presentation.light-theme button {
+      color: #f3f4f6;
+      background: #374151;
+    }
+
+    #action-status {
+      margin-bottom: 0;
+    }
   </style>
 </head>
 <body>
   <main>
-    <h1>Gesture Game Hub</h1>
+    <h1>Hand Gesture Recognizer</h1>
     <p id="status" role="status" aria-live="polite">Loading hand-tracking model...</p>
     <div class="stage">
-      <video id="webcam" autoplay playsinline muted></video>
-      <canvas id="overlay"></canvas>
+      <div class="camera-view">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <div id="gesture-overlay"></div>
+      <div id="swipe-indicator" aria-hidden="true"></div>
+      <div id="swipe-debug"></div>
     </div>
-    <p id="finger-count" aria-live="polite">Fingers up: 0</p>
+    <section id="presentation" aria-label="Gesture-controlled slides">
+      <div class="slide-card" aria-live="polite">
+        <p id="slide-number"></p>
+        <h2 id="slide-title"></h2>
+        <p id="slide-content"></p>
+      </div>
+      <div class="presentation-controls">
+        <button id="previous-slide" type="button">Previous slide</button>
+        <button id="next-slide" type="button">Next slide</button>
+        <button id="toggle-play" type="button">Play slideshow</button>
+        <button id="toggle-theme" type="button">Switch theme</button>
+      </div>
+      <p id="action-status" role="status">Swipe with an open palm to navigate.</p>
+    </section>
   </main>
 
   <script type="module">
+    import { classifyGesture } from "./gesture.js";
+    import {
+      detectSwipe,
+      SWIPE_CONFIG
+    } from "./swipe.js";
+
     // Keep the Tasks Vision package version pinned for repeatable setup.
     const TASKS_VISION_VERSION = "0.10.14";
     const TASKS_VISION_CDN =
@@ -71,13 +186,44 @@
       "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
 
     const status = document.querySelector("#status");
-    const fingerCountDisplay = document.querySelector("#finger-count");
+    const gestureOverlay = document.querySelector("#gesture-overlay");
+    const swipeIndicator = document.querySelector("#swipe-indicator");
+    const swipeDebug = document.querySelector("#swipe-debug");
+    const actionStatus = document.querySelector("#action-status");
     const video = document.querySelector("#webcam");
     const canvas = document.querySelector("#overlay");
     const context = canvas.getContext("2d");
+    const SWIPE_DEBUG_ENABLED = true;
+    const GESTURE_CONTROL_CONFIG = { holdMs: 700, cooldownMs: 1000 };
+    const GESTURE_ACTIONS = { fist: "togglePlay", peace: "toggleTheme" };
+    const slides = [
+      {
+        title: "Hand Gesture Slides",
+        content: "Swipe right or left with an open palm to change slides."
+      },
+      {
+        title: "Gesture controls",
+        content: "Hold a fist to play or pause. Hold a peace sign to switch themes."
+      },
+      {
+        title: "Ready to present",
+        content: "Use the buttons below the camera, or control the slides with your hand."
+      }
+    ];
     let handLandmarker;
     let HandLandmarker;
     let lastVideoTime = -1;
+    const gestureHistories = new Map();
+    const swipeBuffers = new Map();
+    const gestureHoldStates = new Map();
+    const HISTORY_SIZE = 8;
+    const STABLE_COUNT = 5;
+    let activeSlide = 0;
+    let isPlaying = false;
+    let slideTimer;
+    let swipeCooldownUntil = 0;
+    let lastGestureActionAt = -Infinity;
+    let swipeIndicatorTimeout;
     const HAND_CONNECTIONS = [
       [0, 1], [1, 2], [2, 3], [3, 4],
       [0, 5], [5, 6], [6, 7], [7, 8],
@@ -86,42 +232,188 @@
       [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]
     ];
 
-    function getDisplayHandLabel(handedness, handIndex) {
-      if (handedness === "Left") return "Right hand";
-      if (handedness === "Right") return "Left hand";
-      return `Hand ${handIndex + 1}`;
+    function getStableGesture(handIndex, gesture) {
+      const history = gestureHistories.get(handIndex) || [];
+      history.push(gesture);
+      if (history.length > HISTORY_SIZE) history.shift();
+      gestureHistories.set(handIndex, history);
+
+      const counts = new Map();
+      for (const item of history) {
+        counts.set(item, (counts.get(item) || 0) + 1);
+      }
+
+      let winner = "unknown";
+      let winnerCount = 0;
+      for (const [item, count] of counts) {
+        if (count > winnerCount) {
+          winner = item;
+          winnerCount = count;
+        }
+      }
+
+      const stableGesture = winnerCount >= STABLE_COUNT ? winner : null;
+      return {
+        gesture: stableGesture,
+        label: stableGesture
+          ? `${winner} · stable (${winnerCount}/${HISTORY_SIZE})`
+          : `Detecting… (${history.length}/${HISTORY_SIZE})`
+      };
     }
 
-    function drawResults(result) {
-      if (!result || !result.landmarks || !Array.isArray(result.landmarks)) {
+    function renderSlide() {
+      const slide = slides[activeSlide];
+      document.querySelector("#slide-number").textContent =
+        `Slide ${activeSlide + 1} of ${slides.length}`;
+      document.querySelector("#slide-title").textContent = slide.title;
+      document.querySelector("#slide-content").textContent = slide.content;
+    }
+
+    function nextSlide() {
+      activeSlide = (activeSlide + 1) % slides.length;
+      renderSlide();
+    }
+
+    function prevSlide() {
+      activeSlide = (activeSlide - 1 + slides.length) % slides.length;
+      renderSlide();
+    }
+
+    function togglePlay() {
+      isPlaying = !isPlaying;
+      if (isPlaying) {
+        slideTimer = window.setInterval(nextSlide, 5000);
+      } else {
+        window.clearInterval(slideTimer);
+      }
+      document.querySelector("#toggle-play").textContent =
+        isPlaying ? "Pause slideshow" : "Play slideshow";
+      actionStatus.textContent = isPlaying ? "Slideshow playing." : "Slideshow paused.";
+    }
+
+    function toggleTheme() {
+      const presentation = document.querySelector("#presentation");
+      presentation.classList.toggle("light-theme");
+      actionStatus.textContent = presentation.classList.contains("light-theme")
+        ? "Light theme enabled."
+        : "Dark theme enabled.";
+    }
+
+    const gestureActionHandlers = { togglePlay, toggleTheme };
+
+    function updateGestureAction(handIndex, gesture, timestamp) {
+      const actionName = GESTURE_ACTIONS[gesture];
+      if (!actionName) {
+        gestureHoldStates.delete(handIndex);
+        return;
+      }
+
+      let holdState = gestureHoldStates.get(handIndex);
+      if (!holdState || holdState.gesture !== gesture) {
+        holdState = { gesture, startedAt: timestamp, triggered: false };
+        gestureHoldStates.set(handIndex, holdState);
+      }
+      if (holdState.triggered ||
+          timestamp - holdState.startedAt < GESTURE_CONTROL_CONFIG.holdMs ||
+          timestamp - lastGestureActionAt < GESTURE_CONTROL_CONFIG.cooldownMs) {
+        return;
+      }
+
+      gestureActionHandlers[actionName]();
+      holdState.triggered = true;
+      lastGestureActionAt = timestamp;
+    }
+
+    function showSwipeArrow(direction) {
+      swipeIndicator.textContent = direction === "right" ? ">" : "<";
+      window.clearTimeout(swipeIndicatorTimeout);
+      swipeIndicatorTimeout = window.setTimeout(() => {
+        swipeIndicator.textContent = "";
+      }, 500);
+    }
+
+    function updateSwipe(handIndex, landmarks, timestamp) {
+      const palm = landmarks[9];
+      const wrist = landmarks[0];
+      const buffer = swipeBuffers.get(handIndex) || [];
+      buffer.push({
+        timestamp,
+        x: 1 - palm.x,
+        y: palm.y,
+        palmSize: Math.hypot(wrist.x - palm.x, wrist.y - palm.y)
+      });
+      const cutoff = timestamp - SWIPE_CONFIG.windowMs;
+      const recentSamples = buffer.filter((sample) => sample.timestamp >= cutoff);
+      swipeBuffers.set(handIndex, recentSamples);
+
+      const swipe = detectSwipe(recentSamples);
+      if (SWIPE_DEBUG_ENABLED) {
+        swipeDebug.textContent =
+          `Hand ${handIndex + 1} movement: ${swipe.horizontalMovement.toFixed(2)} palm widths`;
+      }
+
+      if (!swipe.direction) return;
+
+      swipeBuffers.clear();
+      swipeCooldownUntil = timestamp + SWIPE_CONFIG.cooldownMs;
+      if (swipe.direction === "right") nextSlide();
+      else prevSlide();
+      showSwipeArrow(swipe.direction);
+      actionStatus.textContent =
+        swipe.direction === "right" ? "Next slide." : "Previous slide.";
+    }
+
+    function updateGestureOverlay(landmarksByHand, timestamp) {
+      gestureOverlay.replaceChildren();
+      if (SWIPE_DEBUG_ENABLED) swipeDebug.textContent = "Swipe movement: 0.00 palm widths";
+
+      for (const handIndex of gestureHistories.keys()) {
+        if (handIndex >= landmarksByHand.length) {
+          gestureHistories.delete(handIndex);
+          swipeBuffers.delete(handIndex);
+          gestureHoldStates.delete(handIndex);
+        }
+      }
+
+      if (landmarksByHand.length === 0) {
+        swipeBuffers.clear();
+        gestureHoldStates.clear();
+        const label = document.createElement("div");
+        label.className = "gesture-label";
+        label.textContent = "No hands detected";
+        gestureOverlay.append(label);
+        return;
+      }
+
+      landmarksByHand.forEach((landmarks, handIndex) => {
+        const label = document.createElement("div");
+        label.className = "gesture-label";
+        const { gesture, label: gestureLabel } =
+          getStableGesture(handIndex, classifyGesture(landmarks));
+        label.textContent = `Hand ${handIndex + 1}: ${gestureLabel}`;
+        gestureOverlay.append(label);
+
+        if (gesture === "open_palm") {
+          gestureHoldStates.delete(handIndex);
+          if (timestamp >= swipeCooldownUntil) updateSwipe(handIndex, landmarks, timestamp);
+          else swipeBuffers.delete(handIndex);
+        } else {
+          swipeBuffers.delete(handIndex);
+          updateGestureAction(handIndex, gesture, timestamp);
+        }
+      });
+    }
+
+    function drawResults(result, timestamp) {
+      if (!result || !Array.isArray(result.landmarks)) {
         return;
       }
 
       context.clearRect(0, 0, canvas.width, canvas.height);
-      const handCounts = [];
+      updateGestureOverlay(result.landmarks, timestamp);
 
       for (let handIndex = 0; handIndex < result.landmarks.length; handIndex++) {
         const landmarks = result.landmarks[handIndex];
-        const handedness = result.handedness?.[handIndex]?.[0]?.categoryName;
-        const displayHandLabel = getDisplayHandLabel(handedness, handIndex);
-
-        let fingerCount = 0;
-        for (const [tipIndex, pipIndex] of [[8, 6], [12, 10], [16, 14], [20, 18]]) {
-          if (landmarks[tipIndex].y < landmarks[pipIndex].y) {
-            fingerCount++;
-          }
-        }
-
-        const thumbTip = landmarks[4];
-        const thumbJoint = landmarks[3];
-        const indexMcp = landmarks[5];
-        const thumbIsExtended =
-          Math.hypot(thumbTip.x - indexMcp.x, thumbTip.y - indexMcp.y) >
-          Math.hypot(thumbJoint.x - indexMcp.x, thumbJoint.y - indexMcp.y);
-        if (thumbIsExtended) {
-          fingerCount++;
-        }
-        handCounts.push(`${displayHandLabel}: ${fingerCount}`);
 
         // Draw the connections between the 21 hand landmarks.
         context.strokeStyle = "#34d399";
@@ -149,17 +441,15 @@
           context.fill();
         }
       }
-
-      fingerCountDisplay.textContent =
-        handCounts.length > 0 ? handCounts.join(" | ") : "Fingers up: 0";
     }
 
     function detectHands() {
       if (video.readyState >= 2 && handLandmarker &&
           video.currentTime !== lastVideoTime) {
         lastVideoTime = video.currentTime;
-        const results = handLandmarker.detectForVideo(video, performance.now());
-        drawResults(results);
+        const timestamp = performance.now();
+        const results = handLandmarker.detectForVideo(video, timestamp);
+        drawResults(results, timestamp);
       }
       requestAnimationFrame(detectHands);
     }
@@ -207,6 +497,13 @@
         }
       }
     }
+
+    if (!SWIPE_DEBUG_ENABLED) swipeDebug.hidden = true;
+    document.querySelector("#previous-slide").addEventListener("click", prevSlide);
+    document.querySelector("#next-slide").addEventListener("click", nextSlide);
+    document.querySelector("#toggle-play").addEventListener("click", togglePlay);
+    document.querySelector("#toggle-theme").addEventListener("click", toggleTheme);
+    renderSlide();
 
     start();
   </script>
