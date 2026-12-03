@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gesture Game Hub</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 2rem;
+      color: #f3f4f6;
+      background: #111827;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+
+    main {
+      width: min(100%, 800px);
+      margin: 0 auto;
+    }
+
+    h1 {
+      margin-top: 0;
+    }
+
+    #status {
+      min-height: 1.5em;
+      margin-bottom: 1rem;
+    }
+
+    #finger-count {
+      font-size: 1.25rem;
+      font-weight: 600;
+    }
+
+    .stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      overflow: hidden;
+      background: #030712;
+      transform: scaleX(-1);
+    }
+
+    video,
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Gesture Game Hub</h1>
+    <p id="status" role="status" aria-live="polite">Loading hand-tracking model...</p>
+    <div class="stage">
+      <video id="webcam" autoplay playsinline muted></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <p id="finger-count" aria-live="polite">Fingers up: 0</p>
+  </main>
+
+  <script type="module">
+    // Keep the Tasks Vision package version pinned for repeatable setup.
+    const TASKS_VISION_VERSION = "0.10.14";
+    const TASKS_VISION_CDN =
+      `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TASKS_VISION_VERSION}`;
+    const MODEL_URL =
+      "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+    const status = document.querySelector("#status");
+    const fingerCountDisplay = document.querySelector("#finger-count");
+    const video = document.querySelector("#webcam");
+    const canvas = document.querySelector("#overlay");
+    const context = canvas.getContext("2d");
+    let handLandmarker;
+    let HandLandmarker;
+    let lastVideoTime = -1;
+    const HAND_CONNECTIONS = [
+      [0, 1], [1, 2], [2, 3], [3, 4],
+      [0, 5], [5, 6], [6, 7], [7, 8],
+      [5, 9], [9, 10], [10, 11], [11, 12],
+      [9, 13], [13, 14], [14, 15], [15, 16],
+      [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]
+    ];
+
+    function getDisplayHandLabel(handedness, handIndex) {
+      if (handedness === "Left") return "Right hand";
+      if (handedness === "Right") return "Left hand";
+      return `Hand ${handIndex + 1}`;
+    }
+
+    function drawResults(result) {
+      if (!result || !result.landmarks || !Array.isArray(result.landmarks)) {
+        return;
+      }
+
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      const handCounts = [];
+
+      for (let handIndex = 0; handIndex < result.landmarks.length; handIndex++) {
+        const landmarks = result.landmarks[handIndex];
+        const handedness = result.handedness?.[handIndex]?.[0]?.categoryName;
+        const displayHandLabel = getDisplayHandLabel(handedness, handIndex);
+
+        let fingerCount = 0;
+        for (const [tipIndex, pipIndex] of [[8, 6], [12, 10], [16, 14], [20, 18]]) {
+          if (landmarks[tipIndex].y < landmarks[pipIndex].y) {
+            fingerCount++;
+          }
+        }
+
+        const thumbTip = landmarks[4];
+        const thumbJoint = landmarks[3];
+        const indexMcp = landmarks[5];
+        const thumbIsExtended =
+          Math.hypot(thumbTip.x - indexMcp.x, thumbTip.y - indexMcp.y) >
+          Math.hypot(thumbJoint.x - indexMcp.x, thumbJoint.y - indexMcp.y);
+        if (thumbIsExtended) {
+          fingerCount++;
+        }
+        handCounts.push(`${displayHandLabel}: ${fingerCount}`);
+
+        // Draw the connections between the 21 hand landmarks.
+        context.strokeStyle = "#34d399";
+        context.lineWidth = Math.max(2, canvas.width / 320);
+        for (const [startIndex, endIndex] of HAND_CONNECTIONS) {
+          const start = landmarks[startIndex];
+          const end = landmarks[endIndex];
+          context.beginPath();
+          context.moveTo(start.x * canvas.width, start.y * canvas.height);
+          context.lineTo(end.x * canvas.width, end.y * canvas.height);
+          context.stroke();
+        }
+
+        // Draw each landmark as a small circle.
+        context.fillStyle = "#facc15";
+        for (const landmark of landmarks) {
+          context.beginPath();
+          context.arc(
+            landmark.x * canvas.width,
+            landmark.y * canvas.height,
+            Math.max(3, canvas.width / 240),
+            0,
+            2 * Math.PI
+          );
+          context.fill();
+        }
+      }
+
+      fingerCountDisplay.textContent =
+        handCounts.length > 0 ? handCounts.join(" | ") : "Fingers up: 0";
+    }
+
+    function detectHands() {
+      if (video.readyState >= 2 && handLandmarker &&
+          video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const results = handLandmarker.detectForVideo(video, performance.now());
+        drawResults(results);
+      }
+      requestAnimationFrame(detectHands);
+    }
+
+    async function start() {
+      try {
+        status.textContent = "Loading hand-tracking model...";
+        const tasksVision = await import(`${TASKS_VISION_CDN}/+esm`);
+        HandLandmarker = tasksVision.HandLandmarker;
+        const fileset = await tasksVision.FilesetResolver.forVisionTasks(
+          `${TASKS_VISION_CDN}/wasm`
+        );
+        handLandmarker = await HandLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: MODEL_URL },
+          runningMode: "VIDEO",
+          numHands: 2
+        });
+
+        status.textContent = "Model ready. Requesting camera access...";
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user" },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        document.querySelector(".stage").style.aspectRatio =
+          `${video.videoWidth} / ${video.videoHeight}`;
+        status.textContent = "Camera ready. Show your hand to the camera.";
+        detectHands();
+
+        window.addEventListener("beforeunload", () => {
+          stream.getTracks().forEach((track) => track.stop());
+          handLandmarker.close();
+        });
+      } catch (error) {
+        console.error(error);
+        if (error.name === "NotAllowedError" || error.name === "PermissionDeniedError") {
+          status.textContent =
+            "Camera access was denied. Allow camera permission in your browser and reload.";
+        } else {
+          status.textContent = `Unable to start hand tracking: ${error.message}`;
+        }
+      }
+    }
+
+    start();
+  </script>
+</body>
+</html>
